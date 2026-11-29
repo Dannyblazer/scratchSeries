@@ -3,9 +3,11 @@ package main
 import (
 	"bufio"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -54,6 +56,7 @@ func handleConn(conn net.Conn) {
 	}
 
 	method, path := parts[0], parts[1]
+	contentLength := 0
 
 	for {
 		line, err := reader.ReadString('\n')
@@ -61,17 +64,42 @@ func handleConn(conn net.Conn) {
 			break
 		}
 
-		switch method {
-		case "GET":
-			writeResponse(conn, 200, fmt.Sprintf("Handling GET request for %s", path))
-		case "POST":
-			writeResponse(conn, 201, fmt.Sprintf("Handling POST request for %s", path))
-		case "DELETE":
-			writeResponse(conn, 200, fmt.Sprintf("Handling DELETE request for %s", path))
-
-		default:
-			writeResponse(conn, 405, "Method Not Allowed")
+		trimmed := strings.TrimRight(line, "\r\n")
+		if trimmed == "" {
+			break
 		}
+
+		if name, val, ok := strings.Cut(trimmed, ":"); ok {
+			if strings.EqualFold(strings.TrimSpace(name), "Content-Length") {
+				n, err := strconv.Atoi(strings.TrimSpace(val))
+				if err != nil || n < 0 {
+					writeResponse(conn, 400, "invalid Content-Length")
+					return
+				}
+				contentLength = n
+			}
+		}
+	}
+
+	const maxBodyByte = 1 << 20 // 1 MiB
+	if contentLength > maxBodyByte {
+		writeResponse(conn, 400, "request body is too large")
+		return
+	}
+
+	var body []byte
+	if contentLength > 0 {
+		body = make([]byte, contentLength)
+		if _, err := io.ReadFull(reader, body); err != nil {
+			writeResponse(conn, 400, "incomplete request body")
+			return
+		}
+	}
+
+	if method == "POST" {
+		writeResponse(conn, 201, fmt.Sprintf("Handling POST request for %s", path))
+	} else {
+		writeResponse(conn, 405, "Method Not Allowed")
 	}
 	log.Println("Received")
 
