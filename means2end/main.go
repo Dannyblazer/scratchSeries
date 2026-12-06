@@ -3,13 +3,27 @@ package main
 import (
 	"bufio"
 	"encoding/binary"
-	"fmt"
 	"io"
 	"log"
+	"math"
 	"net"
 	"os"
 	"time"
 )
+
+type Asset struct {
+	Time  int32
+	Price int32
+}
+
+const (
+	frameSize = 9
+)
+
+type Session struct {
+	History []Asset
+	Track   map[int32]struct{}
+}
 
 func main() {
 	port := os.Getenv("PORT")
@@ -35,36 +49,45 @@ func main() {
 
 func handleConn(conn net.Conn) {
 	defer conn.Close()
+
+	session := Session{
+		Track: make(map[int32]struct{}),
+	}
+
 	reader := bufio.NewReader(conn)
+	frame := make([]byte, frameSize)
 
 	for {
-		_ = conn.SetReadDeadline(time.Now().Add(30 * time.Second))
+		//_ = conn.SetReadDeadline(time.Now().Add(30 * time.Second))
 
-		var msg [9]byte
-		_, err := io.ReadFull(reader, msg[:])
+		_, err := io.ReadFull(reader, frame)
 		if err != nil {
-			log.Println("unable to read: ", err)
+			if err != io.EOF && err != io.ErrUnexpectedEOF {
+				log.Printf("read error: %v", err)
+			}
 			return
 		}
+		cmd := frame[0]
+		sectionA := int32(binary.BigEndian.Uint32(frame[1:5]))
+		sectionB := int32(binary.BigEndian.Uint32(frame[5:]))
 
-		switch msg[0] {
+		switch cmd {
 		case 'I':
 			// Insert operation
-			fmt.Println("Handling operation")
-			// first int32 and timestamp conversion
-			rawFirst := binary.BigEndian.Uint32(msg[1:5])
-			fmt.Println(rawFirst)
-			// last int32
-			rawSecond := binary.BigEndian.Uint32(msg[5:])
-			fmt.Println(rawSecond)
+			if _, exists := session.Track[sectionA]; exists {
+				// Duplicate timestamp handling
+				return
+			}
+			session.History = append(session.History, Asset{Time: sectionA, Price: sectionB})
+			session.Track[sectionA] = struct{}{}
+
 		case 'Q':
-			fmt.Println("Handling operation")
-			// first int32 and timestamp conversion
-			rawMin := binary.BigEndian.Uint32(msg[1:5])
-			fmt.Println(rawMin)
-			// last int32 max timestamp
-			rawMax := int32(binary.BigEndian.Uint32(msg[5:]))
-			fmt.Println(rawMax)
+			// Query operation
+			result := session.Query(sectionA, sectionB)
+			err = writeBinaryReply(conn, result)
+			if err != nil {
+				return
+			}
 		default:
 			// undefined behaviour
 			return
@@ -72,4 +95,40 @@ func handleConn(conn net.Conn) {
 		}
 
 	}
+}
+
+func (s *Session) Query(minTime, maxTime int32) int32 {
+	if minTime > maxTime || len(s.History) == 0 {
+		return 0
+	}
+
+	var total int64
+	var count int64
+
+	for _, asset := range s.History {
+		if asset.Time >= minTime && asset.Time <= maxTime {
+			total += int64(asset.Price)
+			count++
+		}
+	}
+
+	if count == 0 {
+		return 0
+	}
+
+	rounded := math.Round(float64(total) / float64(count))
+	if rounded < math.MinInt32 {
+		return math.MinInt32
+	}
+	return int32(rounded)
+}
+
+func writeBinaryReply(conn net.Conn, value int32) error {
+	var resp [4]byte
+
+	binary.BigEndian.PutUint32(resp[:4], uint32(value))
+
+	_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+	_, err := conn.Write(resp[:])
+	return err
 }
